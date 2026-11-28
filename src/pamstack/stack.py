@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 CONTROL_WORDS = ("required", "requisite", "sufficient", "optional")
 STACK_TYPES = ("auth", "account", "session", "password")
+CONTROL_ACTIONS = ("ignore", "ok", "done", "bad")
 
 _BLOCK_START = re.compile(r"^%block\s+(\S+)\s*$")
 _BLOCK_END = re.compile(r"^%end\s*$")
@@ -47,7 +48,9 @@ def _split_blocks(text: str):
     return body, blocks
 
 
-def _consume(lines, blocks, state, entries):
+def _consume(lines, blocks, state, entries, visiting=None):
+    if visiting is None:
+        visiting = set()
     for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -61,7 +64,13 @@ def _consume(lines, blocks, state, entries):
             name = include.group(1)
             if name not in blocks:
                 raise ValueError("unknown include block: " + name)
-            _consume(blocks[name], blocks, state, entries)
+            if name in visiting:
+                raise ValueError("circular include block: " + name)
+            visiting.add(name)
+            try:
+                _consume(blocks[name], blocks, state, entries, visiting)
+            finally:
+                visiting.discard(name)
             continue
         if _BLOCK_START.match(line) or _BLOCK_END.match(line):
             raise ValueError("block marker outside of a block definition: " + line)
@@ -84,6 +93,20 @@ def _take_control(tokens: Sequence[str]):
     return " ".join(parts), list(tokens[index:])
 
 
+def _parse_control_value(item: str, value: str):
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is not None:
+        if number < 0:
+            raise ValueError("control flag jump must be non-negative: " + item)
+        return number
+    if value not in CONTROL_ACTIONS:
+        raise ValueError("unknown control flag value: " + item)
+    return value
+
+
 def _parse_control(token: str):
     text = str(token).strip()
     if text.startswith("["):
@@ -98,10 +121,7 @@ def _parse_control(token: str):
             value = value.strip().lower()
             if not key or not value:
                 raise ValueError("empty control flag: " + item)
-            try:
-                pairs[key] = int(value)
-            except ValueError:
-                pairs[key] = 0
+            pairs[key] = _parse_control_value(item, value)
         if not pairs:
             raise ValueError("empty control flags")
         return pairs
@@ -115,7 +135,7 @@ def _parse_entry(line: str, service: str, order: int) -> Dict[str, Any]:
     tokens = line.split()
     if len(tokens) < 3:
         raise ValueError("stack line needs type, control and module: " + line)
-    stack_type = tokens[0]
+    stack_type = tokens[0].lower()
     control_token, rest = _take_control(tokens[1:])
     if not rest:
         raise ValueError("stack line needs a module: " + line)
@@ -154,7 +174,7 @@ def resolve_stack(service: str, config: Sequence[Mapping[str, Any]]) -> List[dic
                 "args": list(entry.get("args") or []),
             }
         )
-    return list(reversed(stack))
+    return stack
 
 
 def run(stack: Sequence[Mapping[str, Any]], ctx: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -162,7 +182,6 @@ def run(stack: Sequence[Mapping[str, Any]], ctx: Optional[Mapping[str, Any]] = N
     outcomes = dict((ctx or {}).get("outcomes") or {})
     trail: List[dict] = []
     hard_failure = False
-    granted = False
     reason = "no-failure"
     index = 0
     total = len(stack)
@@ -175,6 +194,7 @@ def run(stack: Sequence[Mapping[str, Any]], ctx: Optional[Mapping[str, Any]] = N
         control = entry.get("control")
         jump = 0
         effect = "continue"
+        stop = False
         if isinstance(control, str):
             if control == "required" and result == "fail":
                 hard_failure = True
@@ -182,12 +202,14 @@ def run(stack: Sequence[Mapping[str, Any]], ctx: Optional[Mapping[str, Any]] = N
             elif control == "requisite" and result == "fail":
                 hard_failure = True
                 reason = "requisite-failed"
+                stop = True
             elif control == "sufficient" and result == "pass":
-                granted = True
-                effect = "grant"
-                reason = "granted"
-            elif control == "optional" and result == "fail":
-                result = "pass"
+                if not hard_failure:
+                    effect = "grant"
+                    reason = "granted"
+                    stop = True
+            # optional failures are ignored for the verdict, but the module's
+            # own result must be recorded truthfully in the trail.
             trail.append({"module": module, "result": result, "effect": effect})
         else:
             action = (control or {}).get("success" if result == "pass" else "default", "ignore")
@@ -197,17 +219,25 @@ def run(stack: Sequence[Mapping[str, Any]], ctx: Optional[Mapping[str, Any]] = N
             else:
                 text = str(action)
                 if text == "done":
-                    granted = True
-                    effect = "grant"
-                    reason = "granted"
+                    stop = True
+                    if not hard_failure:
+                        effect = "grant"
+                        reason = "granted"
                 elif text == "bad":
                     hard_failure = True
                     reason = "bad-flag"
             trail.append({"module": module, "result": result, "effect": effect})
-        index += 1 + jump
+        next_index = index + 1 + jump
+        if next_index > total:
+            raise ValueError(
+                "jump target past end of stack: " + str(next_index) + " > " + str(total)
+            )
+        index = next_index
+        if stop:
+            break
     if hard_failure:
         return {"granted": False, "reason": reason, "trail": trail}
-    return {"granted": True, "reason": "no-failure", "trail": trail}
+    return {"granted": True, "reason": reason, "trail": trail}
 
 
 def check_args(module: str, args: Sequence[str], policy: Optional[Mapping[str, Any]] = None) -> List[str]:
@@ -216,14 +246,28 @@ def check_args(module: str, args: Sequence[str], policy: Optional[Mapping[str, A
     spec = policy.get(module)
     if spec is None:
         return ["unknown-module:" + str(module)]
-    return []
+    allowed = spec.get("allowed") or []
+    unknown: List[str] = []
+    duplicates: List[str] = []
+    seen = set()
+    for arg in args:
+        if arg not in allowed:
+            unknown.append("unknown-arg:" + str(arg))
+        if arg in seen:
+            duplicates.append("duplicate-arg:" + str(arg))
+        seen.add(arg)
+    problems = unknown + duplicates
+    max_count = spec.get("max")
+    if max_count is not None and len(args) > max_count:
+        problems.append("too-many-args:" + str(len(args)))
+    return problems
 
 
 def batch_run(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Run several independent stacks."""
     results: List[Dict[str, Any]] = []
-    ctx: Optional[Mapping[str, Any]] = None
     for item in items:
-        ctx = item.get("ctx") or ctx
-        results.append(run(item.get("stack") or [], ctx or {}))
+        # Every item is independent: a missing context must never inherit the
+        # context supplied to a previous item.
+        results.append(run(item.get("stack") or [], item.get("ctx") or {}))
     return results
